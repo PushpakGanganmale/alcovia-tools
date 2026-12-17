@@ -17,14 +17,28 @@ class ToolError(Exception):
         super().__init__(message)
 
 
-# Policy assumption: latest FAQ F017 supersedes F002.
+# ==================================================
+# CONFIGURATION
+# ==================================================
+
 MIN_RESCHEDULE_NOTICE_HOURS = 12
 MAX_MONTHLY_RESCHEDULES = 3
 MAX_FAQ_RESULTS = 5
 
+TOOL_ARGUMENTS = {
+    "list_students": {"name"},
+    "get_roadmap": {"student_id"},
+    "list_sessions": {"student_id", "status"},
+    "get_progress": {"student_id", "from", "to"},
+    "search_faqs": {"query"},
+    "reschedule_session": {"session_id", "new_datetime"},
+    "escalate_to_coach": {"student_id", "reason", "summary"},
+    "log_feedback": {"student_id", "text"},
+}
+
 
 # ==================================================
-# VALIDATION HELPERS
+# VALIDATION
 # ==================================================
 
 def parse_datetime(value):
@@ -33,6 +47,7 @@ def parse_datetime(value):
 
     try:
         text = value.strip()
+
         if text.endswith("Z"):
             text = text[:-1] + "+00:00"
 
@@ -43,10 +58,10 @@ def parse_datetime(value):
 
         return result
 
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         raise ToolError(
             "invalid_request",
-            "Datetime must be valid ISO format and include a timezone."
+            "Datetime must be ISO format and include a timezone."
         )
 
 
@@ -58,18 +73,22 @@ def parse_date(value, field_name):
     if value is None:
         return None
 
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str):
         raise ToolError(
             "invalid_request",
-            f"{field_name} must be a valid ISO date."
+            f"{field_name} must use YYYY-MM-DD format."
         )
 
     try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value.strip()):
+            raise ValueError
+
         return date.fromisoformat(value.strip())
+
     except ValueError:
         raise ToolError(
             "invalid_request",
-            f"Invalid {field_name} date."
+            f"Invalid {field_name} date. Use YYYY-MM-DD."
         )
 
 
@@ -83,6 +102,23 @@ def require_string(args, key):
         )
 
     return value.strip()
+
+
+def validate_arguments(tool_name, args):
+    if not isinstance(args, dict):
+        raise ToolError(
+            "invalid_request",
+            "'args' must be a JSON object."
+        )
+
+    allowed = TOOL_ARGUMENTS[tool_name]
+    unknown = set(args) - allowed
+
+    if unknown:
+        raise ToolError(
+            "invalid_request",
+            f"Unexpected argument(s): {', '.join(sorted(unknown))}."
+        )
 
 
 def check_student_access(caller_id, role, student_id):
@@ -103,15 +139,15 @@ def check_student_access(caller_id, role, student_id):
 def get_student(student_id):
     return next(
         (
-            s for s in DATA["students"]
-            if s["student_id"] == student_id
+            student for student in DATA["students"]
+            if student["student_id"] == student_id
         ),
         None
     )
 
 
 # ==================================================
-# SAFE OUTPUT HELPERS
+# SAFE OUTPUT
 # ==================================================
 
 def public_session(session):
@@ -128,7 +164,7 @@ def public_session(session):
 
 
 # ==================================================
-# ACTION LOG HELPERS
+# ACTION LOG
 # ==================================================
 
 def read_action_log():
@@ -137,14 +173,23 @@ def read_action_log():
 
     records = []
 
-    with ACTION_LOG.open("r", encoding="utf-8") as file:
-        for line in file:
-            try:
-                record = json.loads(line)
-                if isinstance(record, dict):
-                    records.append(record)
-            except (json.JSONDecodeError, TypeError):
-                continue
+    try:
+        with ACTION_LOG.open("r", encoding="utf-8") as file:
+            for line in file:
+                try:
+                    record = json.loads(line)
+
+                    if isinstance(record, dict):
+                        records.append(record)
+
+                except (json.JSONDecodeError, TypeError):
+                    continue
+
+    except OSError:
+        raise ToolError(
+            "invalid_request",
+            "Unable to read the action log."
+        )
 
     return records
 
@@ -157,10 +202,8 @@ def next_action_id(field, prefix):
 
         if isinstance(value, str) and value.startswith(prefix):
             try:
-                highest = max(
-                    highest,
-                    int(value[len(prefix):])
-                )
+                number = int(value[len(prefix):])
+                highest = max(highest, number)
             except ValueError:
                 continue
 
@@ -229,6 +272,7 @@ def list_students(caller_id, role, args):
     name = args.get("name")
 
     if name is not None:
+
         if not isinstance(name, str) or not name.strip():
             raise ToolError(
                 "invalid_request",
@@ -261,6 +305,7 @@ def list_students(caller_id, role, args):
 # ==================================================
 
 def get_roadmap(caller_id, role, args):
+
     student_id = require_string(args, "student_id")
 
     check_student_access(caller_id, role, student_id)
@@ -276,7 +321,7 @@ def get_roadmap(caller_id, role, args):
     if roadmap is None:
         raise ToolError("not_found", "Roadmap not found.")
 
-    return {"roadmap": deepcopy(roadmap)}
+    return deepcopy(roadmap)
 
 
 # ==================================================
@@ -284,6 +329,7 @@ def get_roadmap(caller_id, role, args):
 # ==================================================
 
 def list_sessions(caller_id, role, args):
+
     student_id = require_string(args, "student_id")
 
     check_student_access(caller_id, role, student_id)
@@ -300,6 +346,7 @@ def list_sessions(caller_id, role, args):
     result = []
 
     for session in DATA["sessions"]:
+
         if session["student_id"] != student_id:
             continue
 
@@ -309,20 +356,25 @@ def list_sessions(caller_id, role, args):
         start = parse_datetime(session["start"])
 
         if status_filter == "upcoming":
+
             if session["status"] != "scheduled" or start < now:
                 continue
 
         elif status_filter == "past":
+
             if start >= now:
                 continue
 
         result.append(session)
 
-    result.sort(key=lambda s: parse_datetime(s["start"]))
+    result.sort(
+        key=lambda s: parse_datetime(s["start"])
+    )
 
     return {
         "sessions": [
-            public_session(s) for s in result
+            public_session(session)
+            for session in result
         ]
     }
 
@@ -332,6 +384,7 @@ def list_sessions(caller_id, role, args):
 # ==================================================
 
 def get_progress(caller_id, role, args):
+
     student_id = require_string(args, "student_id")
 
     check_student_access(caller_id, role, student_id)
@@ -348,6 +401,7 @@ def get_progress(caller_id, role, args):
     entries = []
 
     for log in DATA["progress_logs"]:
+
         if log["student_id"] != student_id:
             continue
 
@@ -366,7 +420,7 @@ def get_progress(caller_id, role, args):
             "text": log["text"],
         })
 
-    entries.sort(key=lambda x: x["date"])
+    entries.sort(key=lambda entry: entry["date"])
 
     return {"entries": entries}
 
@@ -376,6 +430,7 @@ def get_progress(caller_id, role, args):
 # ==================================================
 
 def normalize_words(text):
+
     ignored = {
         "a", "an", "the", "is", "are", "how", "what",
         "do", "does", "and", "i", "can", "to", "of",
@@ -394,10 +449,12 @@ def normalize_words(text):
         "classes": "class",
     }
 
-    words = re.findall(r"[a-z0-9]+", text.casefold())
+    words = re.findall(r"[a-z0-9]+", str(text).casefold())
+
     result = set()
 
     for word in words:
+
         if word in ignored:
             continue
 
@@ -405,6 +462,7 @@ def normalize_words(text):
 
         if word.endswith("ies") and len(word) > 4:
             word = word[:-3] + "y"
+
         elif word.endswith("s") and not word.endswith("ss") and len(word) > 3:
             word = word[:-1]
 
@@ -413,40 +471,85 @@ def normalize_words(text):
     return result
 
 
+def latest_faq_versions():
+
+    """
+    Return the newest version of each FAQ question.
+    Audience filtering happens after version selection.
+    """
+
+    latest = {}
+
+    for faq in DATA["faqs"]:
+
+        question_words = normalize_words(
+            faq.get("question", "")
+        )
+
+        if not question_words:
+            continue
+
+        key = frozenset(question_words)
+
+        updated_at = faq.get("updated_at", "")
+
+        current = latest.get(key)
+
+        if (
+            current is None
+            or updated_at > current.get("updated_at", "")
+        ):
+            latest[key] = faq
+
+    return list(latest.values())
+
+
 def search_faqs(caller_id, role, args):
+
     query = require_string(args, "query")
+
     query_words = normalize_words(query)
 
     if not query_words:
         return {"results": []}
 
-    question_matches = []
-    answer_matches = []
+    matches = []
 
-    for faq in DATA["faqs"]:
-        if faq.get("audience", "all") not in ("all", role):
+    for faq in latest_faq_versions():
+
+        # Never expose FAQs to unauthorized audiences.
+        audience = faq.get("audience", "all")
+
+        if audience not in ("all", role):
             continue
 
-        question_words = normalize_words(faq.get("question", ""))
-        answer_words = normalize_words(faq.get("answer", ""))
+        question_words = normalize_words(
+            faq.get("question", "")
+        )
 
-        q_overlap = query_words & question_words
-        a_overlap = query_words & answer_words
+        if not question_words:
+            continue
 
-        q_score = len(q_overlap) / len(query_words)
-        a_score = len(a_overlap) / len(query_words)
+        # Match query against question ONLY.
+        # Do not search answers independently.
+        common_words = query_words & question_words
 
-        if q_score >= 0.5:
-            question_matches.append((q_score, faq))
-        elif a_score >= 0.7:
-            answer_matches.append((a_score, faq))
+        score = len(common_words) / len(query_words)
 
-    matches = question_matches or answer_matches
+        if score < 0.5:
+            continue
 
+        matches.append((
+            score,
+            faq.get("updated_at", ""),
+            faq
+        ))
+
+    # Relevance first, latest update second.
     matches.sort(
         key=lambda item: (
             item[0],
-            item[1].get("updated_at", "")
+            item[1]
         ),
         reverse=True
     )
@@ -459,7 +562,7 @@ def search_faqs(caller_id, role, args):
                 "answer": faq["answer"],
                 "updated_at": faq["updated_at"],
             }
-            for score, faq in matches[:MAX_FAQ_RESULTS]
+            for _, _, faq in matches[:MAX_FAQ_RESULTS]
         ]
     }
 
@@ -469,11 +572,14 @@ def search_faqs(caller_id, role, args):
 # ==================================================
 
 def reschedule_session(caller_id, role, args):
+
     session_id = require_string(args, "session_id")
     new_text = require_string(args, "new_datetime")
+
     new_datetime = parse_datetime(new_text)
 
     with _storage_lock:
+
         session = next(
             (
                 s for s in DATA["sessions"]
@@ -490,6 +596,7 @@ def reschedule_session(caller_id, role, args):
         check_student_access(caller_id, role, student_id)
 
         now = get_now()
+
         current_start = parse_datetime(session["start"])
 
         if session["status"] != "scheduled" or current_start <= now:
@@ -512,20 +619,23 @@ def reschedule_session(caller_id, role, args):
                 "New time is the same as the current time."
             )
 
-        month = new_datetime.strftime("%Y-%m")
+        target_month = new_datetime.strftime("%Y-%m")
+
         count = 0
 
         for action in read_action_log():
+
             if (
                 action.get("action") == "reschedule_session"
                 and action.get("student_id") == student_id
             ):
+
                 try:
                     logged_month = parse_datetime(
                         action["new_datetime"]
                     ).strftime("%Y-%m")
 
-                    if logged_month == month:
+                    if logged_month == target_month:
                         count += 1
 
                 except (KeyError, ToolError):
@@ -537,22 +647,37 @@ def reschedule_session(caller_id, role, args):
                 "Monthly rescheduling limit reached."
             )
 
+        new_end = new_datetime + timedelta(
+            minutes=session["duration_min"]
+        )
+
         for other in DATA["sessions"]:
+
             if (
-                other["session_id"] != session_id
-                and other["student_id"] == student_id
-                and other["status"] == "scheduled"
-                and parse_datetime(other["start"]) == new_datetime
+                other["session_id"] == session_id
+                or other["student_id"] != student_id
+                or other["status"] != "scheduled"
             ):
+                continue
+
+            other_start = parse_datetime(other["start"])
+
+            other_end = other_start + timedelta(
+                minutes=other["duration_min"]
+            )
+
+            if new_datetime < other_end and other_start < new_end:
                 raise ToolError(
                     "invalid_request",
-                    "Another session already exists at this time."
+                    "Another session overlaps with this time."
                 )
 
         old_datetime = session["start"]
+
         session["start"] = new_text
 
         try:
+
             save_collection("sessions")
 
             append_action({
@@ -567,6 +692,7 @@ def reschedule_session(caller_id, role, args):
             })
 
         except Exception:
+
             session["start"] = old_datetime
 
             try:
@@ -584,6 +710,7 @@ def reschedule_session(caller_id, role, args):
 # ==================================================
 
 def escalate_to_coach(caller_id, role, args):
+
     student_id = require_string(args, "student_id")
     reason = require_string(args, "reason")
     summary = require_string(args, "summary")
@@ -604,6 +731,7 @@ def escalate_to_coach(caller_id, role, args):
         )
 
     with _storage_lock:
+
         task = {
             "task_id": next_action_id("task_id", "T-"),
             "student_id": student_id,
@@ -628,12 +756,14 @@ def escalate_to_coach(caller_id, role, args):
 # ==================================================
 
 def log_feedback(caller_id, role, args):
+
     student_id = require_string(args, "student_id")
     feedback_text = require_string(args, "text")
 
     check_student_access(caller_id, role, student_id)
 
     with _storage_lock:
+
         feedback = {
             "feedback_id": next_action_id("feedback_id", "FB-"),
             "student_id": student_id,
@@ -679,6 +809,7 @@ def run_tool(tool_name, caller_id, role, args):
     valid, error = validate_caller(caller_id, role)
 
     if not valid:
+
         if error == "invalid_request":
             raise ToolError(
                 "invalid_request",
@@ -690,11 +821,7 @@ def run_tool(tool_name, caller_id, role, args):
             "Caller could not be verified."
         )
 
-    if not isinstance(args, dict):
-        raise ToolError(
-            "invalid_request",
-            "'args' must be a JSON object."
-        )
+    validate_arguments(tool_name, args)
 
     return TOOL_FUNCTIONS[tool_name](
         caller_id,
